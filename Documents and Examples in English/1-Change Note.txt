@@ -1,4 +1,11 @@
 
+2026.12.2
+1. [Fix] The program failed to start on computers without a VISA driver (Keysight IO Libraries Suite or NI-VISA) installed. A missing library of this kind now affects only the function that needs it; the program starts as usual and tells you the function is unavailable when you try to use it:
+	- VISA driver: affects the visa_* commands. Without a driver, the program falls back to its own built-in way, which works with LAN and serial instruments; a GPIB card still needs the driver.
+	- SSH, the image in the About window, and saving regex match results as xlsx: these also only show a message, and serial and the other functions are not affected.
+
+2. [New] Example script 11 now includes commands for reading the present output voltage and current of the power supply.
+
 2026.11.27
 1. [New] Drag to swap two buttons in the key button area.
 	- Hold the left mouse button on a button, drag it onto another button in the same tab and release: the names and multi-line contents of the two buttons are swapped. Releasing on an empty button moves the button there.
