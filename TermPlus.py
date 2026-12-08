@@ -21,10 +21,30 @@ import keyword
 import os # 遍历目录
 import queue
 import random
-import paramiko
-import pyvisa
-from pyvisa.constants import AccessModes
-from PIL import Image, ImageTk
+# ------------------------------------------------------------
+# 可选依赖：下面这几个库都带原生 DLL，缺失或损坏时只让对应的那一个功能不可用，
+# 不影响程序启动和其他功能。用到的地方会提示该功能不可用。
+#   paramiko -> SSH 连接
+#   pyvisa   -> visa_* 命令（仪器远程控制）
+#   PIL      -> About 窗口里的图片
+#   openpyxl -> 正则匹配结果导出 xlsx（用到时才导入，见 _save_result_as_xlsx）
+# 必需的只有 tkinter 和标准库，缺了它们没法运行，也无法兜底。
+# ------------------------------------------------------------
+try:
+    import paramiko
+except Exception:
+    paramiko = None
+try:
+    import pyvisa
+    from pyvisa.constants import AccessModes
+except Exception:
+    pyvisa = None
+    AccessModes = None
+try:
+    from PIL import Image, ImageTk
+except Exception:
+    Image = None
+    ImageTk = None
 import platform
 import re # 加载脚本文件
 import subprocess
@@ -2306,7 +2326,12 @@ class RegexMonitor:
             messagebox.showerror(tr("common.error", "Error"), tr("regex.save_failed", "Save failed: {error}", error=e), parent=self.window)
 
     def _save_result_as_xlsx(self, path):
-        import openpyxl
+        try:
+            import openpyxl
+        except Exception:
+            # 调用方会把这个消息显示在“保存失败”提示框里
+            raise RuntimeError(tr("regex.no_openpyxl",
+                                  "openpyxl is not available, cannot save as xlsx. Save as .txt instead."))
         seq_width = 5
         col_widths = []
         max_rows = max((len(r["results"]) for r in self.rules), default=0)
@@ -2440,8 +2465,9 @@ class SerialGUI:
         self.wait_for_initial_index  = None
         self.auto_delete_lock_count = 0
 
-        # 初始化 PyVISA ResourceManager，psu 初始为 None
-        self.rm  = pyvisa.ResourceManager()
+        # PyVISA ResourceManager 第一次用 visa_init 时才创建（见 _get_visa_rm），
+        # 电脑上没装 VISA 驱动时程序照常启动，psu 初始为 None
+        self.rm  = None
         self.psu = None
 
         # 字体设置
@@ -3401,6 +3427,8 @@ class SerialGUI:
     
         # 加载大图
         try:
+            if Image is None:
+                raise RuntimeError(tr("main.no_pillow", "Pillow is not available"))
             # 解码 base64 数据
             img_data = base64.b64decode(img_base64)
             img_pil = Image.open(io.BytesIO(img_data))
@@ -6315,9 +6343,36 @@ Traceback:
                 edit_win.destroy()
             del self.cell_edit_windows[cell_id]
             
+    def _get_visa_rm(self):
+        """取 VISA ResourceManager，第一次调用时创建。
+        优先用电脑上安装的 VISA 驱动（Keysight IO Libraries / NI-VISA）；没装时改用打包进来的
+        纯 Python 后端 pyvisa-py（@py，支持 TCPIP / 串口 等，不支持 GPIB 卡）。都不行时抛出异常，
+        由调用处显示“VISA 初始化失败”，不影响其他功能。"""
+        if self.rm is not None:
+            return self.rm
+        if pyvisa is None:
+            raise RuntimeError(tr("visa.no_pyvisa", "pyvisa is not available, VISA commands cannot be used."))
+        try:
+            self.rm = pyvisa.ResourceManager()
+        except Exception as first_error:
+            try:
+                self.rm = pyvisa.ResourceManager("@py")
+            except Exception:
+                raise RuntimeError(tr("visa.no_library",
+                                      "No VISA library found. Install Keysight IO Libraries Suite or NI-VISA. ({error})",
+                                      error=first_error))
+        return self.rm
+
+    @staticmethod
+    def _visa_open_kwargs():
+        kwargs = {"open_timeout": 3000}
+        if AccessModes is not None:
+            kwargs["access_mode"] = AccessModes.shared_lock
+        return kwargs
+
     def _script_visa_init(self, address):
         try:
-            visa_res = self.rm.open_resource(address, access_mode=AccessModes.shared_lock, open_timeout=3000)
+            visa_res = self._get_visa_rm().open_resource(address, **self._visa_open_kwargs())
             self.psu = VisaComm(visa_res)
             self.tk_safe(lambda: self.text_area.insert(tk.END, "√ " + tr("visa.init_ok", "VISA initialized: {address}", address=address) + "\n"))
         except Exception as e:
@@ -6435,7 +6490,7 @@ Traceback:
             if addr is not None:
                 addr = addr.strip("\"'")
                 try:
-                    visa_res = self.rm.open_resource(addr, access_mode=AccessModes.shared_lock, open_timeout=3000)
+                    visa_res = self._get_visa_rm().open_resource(addr, **self._visa_open_kwargs())
                     self.psu = VisaComm(visa_res)
                     self.tk_safe(lambda: self.text_area.insert(tk.END, "√ " + tr("visa.init_ok", "VISA initialized: {address}", address=addr) + "\n"))
                 except Exception as e:
@@ -7650,7 +7705,13 @@ Traceback:
             self._sync_busy = False
 
     def get_ports(self):
-        ports = [port.device for port in serial.tools.list_ports.comports()]
+        # 扫描串口要读注册表、调 Windows 接口，极端情况下可能出错；
+        # 这里兜底，避免启动时（创建串口下拉框）因此起不来
+        try:
+            ports = [port.device for port in serial.tools.list_ports.comports()]
+        except Exception as e:
+            print(f"扫描串口失败: {e}")
+            ports = []
         return ports if ports else [tr("send.no_ports", "No ports available")]
 
     def refresh_ports(self):
@@ -7763,6 +7824,13 @@ Traceback:
         tk.Button(btn_frame, text=tr("ssh.disconnect", "Disconnect"), command=disconnect_ssh).pack(side=tk.LEFT, padx=5)
 
     def _ssh_connect_thread(self):
+        if paramiko is None:
+            self.tk_safe(lambda: messagebox.showerror(
+                tr("ssh.connect_failed", "SSH Connection Failed"),
+                tr("ssh.no_paramiko",
+                   "paramiko is not available, so SSH cannot be used. Serial and the other functions still work."),
+                parent=self.root))
+            return
         try:
             # 创建 SSH 客户端
             self.ssh_client = paramiko.SSHClient()
